@@ -66,7 +66,7 @@ FUSED_PARTS = {
 @dataclass
 class Config:
     model: str
-    dtype: torch.dtype = torch.bfloat16
+    dtype: torch.dtype = torch.float16
     max_model_len: int = 4096
     attention_backend: str = "flash_attn"
 
