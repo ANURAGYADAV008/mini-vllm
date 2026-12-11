@@ -1,12 +1,17 @@
 import copy
+import argparse
+import asyncio
 import glob
+import importlib
 import math
 import os
 import re
 import time
+import uuid
 import warnings
 from collections import OrderedDict, deque
 from dataclasses import dataclass
+from typing import Any, AsyncIterator, Sequence
 import numpy as np
 
 import torch
@@ -18,19 +23,22 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig
+import uvicorn
 
 try:
-    from flash_attn import flash_attn_varlen_func
+    flash_attn_varlen_func = importlib.import_module("flash_attn").flash_attn_varlen_func
     FLASH_ATTN_AVAILABLE = True
 except Exception:
     flash_attn_varlen_func = None
     FLASH_ATTN_AVAILABLE = False
 
 try:
-    import tinykernels as tk
-    import tinycomm as tc
+    tk = importlib.import_module("tinykernels")
+    tc = importlib.import_module("tinycomm")
     TRITON_KERNELS_AVAILABLE = True
 except Exception:
+    tk = None
+    tc = None
     TRITON_KERNELS_AVAILABLE = False
 
 ### GLOBAL VARIABLES ###
@@ -70,6 +78,10 @@ class Config:
 
     block_size: int = 0
     max_num_seqs: int = 128
+    tensor_parallel_size: int = 1
+    expert_parallel: bool = False
+    p2p_all_reduce: bool = True
+    use_triton_kernels: bool = True
 
     def __post_init__(self):
         if self.attention_backend == "flash_attn" and not FLASH_ATTN_AVAILABLE:
@@ -90,6 +102,8 @@ class SamplingParams:
     top_k: int = -1
     max_tokens: int = 64
     ignore_eos: bool = False
+    repetition_penalty: float = 1.0
+    repeat_last_n: int = 0
 
     forced_token_ids: list[int] | None = None
     return_logprobs: bool = False
@@ -505,6 +519,8 @@ class Attention(nn.Module):
         if meta is None:
             return self.o_proj(q.reshape(T, -1) * 0)
 
+        if self.kv_cache is None:
+            raise RuntimeError("KV cache has not been initialized")
         k_cache, v_cache = self.kv_cache[0], self.kv_cache[1]
         n = meta.slot_mapping.shape[0]
 
@@ -602,15 +618,16 @@ def load_model(name: str, dtype, max_position: int):
                         name_ = key.removeprefix("model.")
                         if name_ in params:
                             params[name_].copy_(fh.get_tensor(key))
+        model.config = cfg
         return model.eval()
     
     
 def sample(logits,params):
     ##Logics: B*V
     #params:[sampling_1,sampling_2,sampling_3]
-    greedy=logits.argmax(asix=-1)
+    greedy = logits.argmax(dim=-1)
     
-    if all(p.temeprature==0 for p in params):
+    if all(p.temperature == 0 for p in params):
         return greedy.tolist()
     
     dev=logits.device 
@@ -625,11 +642,11 @@ def sample(logits,params):
     
     sorted_logits,idx=logits.sort(-1,descending=True)
     
-    ranks=torch.arange(B,device=dev)[None,:]
+    ranks = torch.arange(V, device=dev)[None, :]
     
-    probs=sorted_logits.softmax(asix=-1)
+    probs = sorted_logits.softmax(dim=-1)
     
-    drop=(ranks >=top_k[:None]) | (probs.cumsum(-1)-probs > top_p[:,None])
+    drop = (ranks >= top_k[:, None]) | (probs.cumsum(-1) - probs > top_p[:, None])
     sorted_logits=sorted_logits.masked_fill(drop,float("-inf"))
     
     probs=torch.empty_like(logits).scatter_(-1,idx,sorted_logits).softmax(dim=-1)
@@ -677,8 +694,8 @@ class ModelRunner:
         ]
 
     def allocate_kv_cache(self):
-        global attention_meta
-        attention_meta = None
+        global ATTN_META
+        ATTN_META = None
         torch.cuda.reset_peak_memory_stats()
 
         # Profile peak activation & workspace memory using worst-case token count
@@ -687,7 +704,7 @@ class ModelRunner:
         dummy_pos = torch.zeros(N, dtype=torch.int64, device="cuda")
         with torch.inference_mode():
             h = self.model(dummy_ids, dummy_pos)
-            _ = torch.softmax(self.model.lm_head(h), dim=-1)
+            _ = self.model.logits(h)
         del h, dummy_ids, dummy_pos
         torch.cuda.synchronize()
 
@@ -778,14 +795,14 @@ class ModelRunner:
         return T, meta, logit_rows
 
     def capture_cudagraphs(self):
-        global attention_meta
-        if self.cfg.attn_backend == "torch":
+        global ATTN_META
+        if self.cfg.attention_backend == "torch":
             return
 
         pool = torch.cuda.graph_pool_handle()
         for batch_size in reversed(self.graph_sizes):
             T, meta, _ = self.prepare([], pad_to=batch_size, for_graph=True)
-            attention_meta = meta
+            ATTN_META = meta
 
             # Warmup run before graph capture
             with torch.inference_mode():
@@ -802,39 +819,22 @@ class ModelRunner:
     @torch.inference_mode()
     def run(self, batch):
         global ATTN_META
-        t = time.time()
-        pool=torch.cuda.graph_pool_handle()
         
-        for bsz in reversed(self.graph_sizes):
-            T,meta,_=self.prepare([],pad_to=bsz,for_graph=True)
-            
-            self.model(self.input_ids[:T],self.positions[:T])
-            
-            q=torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g,pool=pool):
-                out=self.model(self.input_ids[:T],self.positions[:T])
-            self.graphs[bsz]=(g,out)
-            
-            print(f"[miniVLLM] captured {len(self.graphs)} decode CUDA graphs in {time.time()-t:.2f} s")
-    @torch.inference_mode()
-    def run(self,batch):
-        global ATTN_META
+        is_decode = all(s.num_new == 1 for s in batch)
         
-        is_decode=all(s.num_new==1 for s in batch)
-        
-        size=next((s for s in self.graph_sizes if s>=len(batch)) ,None) 
+        size = next((s for s in self.graph_sizes if s >= len(batch)), None)
         
         if self.graphs and is_decode and size is not None:
-            T,ATTN_META,rows=self.prepare(batch,pad_to=size,for_graph=True)
-            graph,out=self.graphs[size]
+            T, ATTN_META, rows = self.prepare(batch, pad_to=size, for_graph=True)
+            graph, out = self.graphs[size]
             graph.replay()
             hidden=out
         else:
-            T,ATTN_META,rows=self.prepare(batch)
-            hidden=self.model(self.input_ids[:T],self.positions[:T])
+            T, ATTN_META, rows = self.prepare(batch)
+            hidden = self.model(self.input_ids[:T], self.positions[:T])
             
-        logits=self.model.logits(hidden[rows])
-        return sample(logits,[s.req.params for s in batch]),logits
+        logits = self.model.logits(hidden[rows])
+        return sample(logits, [s.req.params for s in batch]), logits
     
 ###ENGINE
 @dataclass
@@ -866,13 +866,13 @@ class DeTokenizer:
             skip_special_tokens=True
         )
         
-        if len(new)<=len(old) or (new.endwith("?") an not final):
+        if len(new) <= len(old) or (new.endswith("�") and not final):
             return ""
         
         delta=new[len(old):]
         self.text+=delta
         
-        self.prefix,self.read=self.read,len(ids)
+        self.read = len(ids)
         
         return delta
 class Engine:
@@ -888,7 +888,150 @@ class Engine:
             pass 
         
         self.stop_ids.discard(None)
-       self.runner=Model.Runner(cfg)
+        self.runner=ModelRunner(cfg)
+        num_blocks=self.runner.allocate_kv_cache()
+       
+        if cfg.use_cuda_graphs:
+           self.runner.capture_cudagraphs()
+           
+        self.kv=KVcacheManager(num_blocks,cfg.block_size,cfg.enable_prefix_caching)
+        self.scheduler=Scheduler(cfg,self.kv)
+        
+        self.detok:dict[str,DeTokenizer]={}
+        self.requests:dict[str,Request]={}
+        
+    def add_request(self, prompt, params, request_id=None):
+        ids = self.tokenizer.encode(prompt) if isinstance(prompt, str) else list(prompt)
+        
+        assert 0<len(ids) < self.cfg.max_model_len, "prompt is too long"
+        
+        rid=request_id or uuid.uuid4().hex
+        
+        self.requests[rid] = req = Request(rid, ids, params)
+        self.scheduler.add(req)
+        
+        self.detok[rid]=DeTokenizer(self.tokenizer)
+        
+        return rid
+    
+    def abort(self,request_id:str)->None:
+        """Client went away: stop the request and give its KV blocks back."""
+        
+        req=self.requests.pop(request_id,None) 
+        if req is not None and not req.finished:
+            self.scheduler.finish(req,"abort")
+            self.detok.pop(request_id,None)
+        
+    def has_work(self):
+        return self.scheduler.has_work()
+    
+    def step(self):
+        batch=self.scheduler.schedule()
+        
+        if not batch:
+            return []
+        tokens,logits=self.runner.run(batch)
+        
+        outputs=[]
+        
+        for i ,(s,tok) in enumerate(zip(batch,tokens)):
+            req=s.req
+            
+            if not s.completes_prompt:
+                continue
+            
+            req.token_ids.append(tok)
+            n_out=len(req.output_ids)
+            if tok in self.stop_ids and not req.params.ignore_eos:
+                self.scheduler.finish(req, "stop")
+            elif n_out >= req.params.max_tokens or req.num_tokens >= self.cfg.max_model_len:
+                self.scheduler.finish(req, "length")
+
+            d = self.detok[req.request_id]
+            delta = d.update(req.output_ids, req.finished)
+            outputs.append(Output(
+                req.request_id, d.text, delta, req.output_ids, req.finished,
+                req.finish_reason, req.prompt_len, req.num_cached_tokens,
+                req.logprobs if req.params.return_logprobs else None,
+            ))
+            if req.finished:
+                del self.detok[req.request_id]
+                self.requests.pop(req.request_id, None)
+
+        return outputs
+    def generate(self, prompts: Sequence[str | Sequence[int]], params: SamplingParams | list[SamplingParams]):
+        params = params if isinstance(params, list) else [params] * len(prompts)
+        if len(params) != len(prompts):
+            raise ValueError("prompts and sampling parameters must have the same length")
+        request_ids = [self.add_request(prompt, param) for prompt, param in zip(prompts, params)]
+        completed: dict[str, Output] = {}
+        while self.has_work():
+            for output in self.step():
+                if output.finished:
+                    completed[output.request_id] = output
+        return [completed[request_id] for request_id in request_ids]
+
+
+def create_app(engine: Engine) -> FastAPI:
+    app = FastAPI(title="mini-vLLM")
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.post("/generate")
+    async def generate(body: dict[str, Any]):
+        prompts = body.get("prompts", body.get("prompt"))
+        if prompts is None:
+            return JSONResponse({"error": "provide prompt or prompts"}, status_code=422)
+        prompts = [prompts] if isinstance(prompts, str) else prompts
+        if not isinstance(prompts, list) or not all(isinstance(prompt, str) for prompt in prompts):
+            return JSONResponse({"error": "prompt(s) must be strings"}, status_code=422)
+        allowed = set(SamplingParams.__dataclass_fields__)
+        params = SamplingParams(**{key: value for key, value in body.items() if key in allowed})
+        outputs = await asyncio.to_thread(engine.generate, prompts, params)
+        return {"outputs": [output.__dict__ for output in outputs]}
+
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["serve", "generate"])
+    parser.add_argument("--model", default="Qwen/Qwen3-8B")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--prompt", default="The capital of France is")
+    parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--attention-backend", default="flash_attn", choices=list(ATTN_BACKENDS))
+    parser.add_argument("--max-model-len", type=int, default=8192)
+    parser.add_argument("--max-num-seqs", type=int, default=256)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    parser.add_argument("--no-cuda-graphs", action="store_true")
+    parser.add_argument("--no-prefix-caching", action="store_true")
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    cfg = Config(model=args.model, attention_backend=args.attention_backend,
+                 max_model_len=args.max_model_len, max_num_seqs=args.max_num_seqs,
+                 max_num_batched_tokens=args.max_num_batched_tokens,
+                 gpu_memory_utilization=args.gpu_memory_utilization,
+                 use_cuda_graphs=not args.no_cuda_graphs,
+                 enable_prefix_caching=not args.no_prefix_caching, seed=args.seed)
+    engine = Engine(cfg)
+    if args.command == "generate":
+        output = engine.generate([args.prompt], SamplingParams(
+            temperature=args.temperature, max_tokens=args.max_tokens))[0]
+        print(args.prompt + output.text)
+        return
+    uvicorn.run(create_app(engine), host="0.0.0.0", port=args.port)
+
+
+if __name__ == "__main__":
+    main()
+            
+       
+       
         
     
                   
