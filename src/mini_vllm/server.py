@@ -995,6 +995,56 @@ def create_app(engine: Engine) -> FastAPI:
     return app
 
 
+class AsyncEngine:
+    """
+    This class bridges the async web server (FastApi) with a syncronous , comoute heavy
+    model engine.It runs the model in a dedicated Background thread, so that web
+    request are not blocked while the Gpu is Processing.
+    """
+    def __init__(self,engine:Engine):
+    self.engine=engine
+    self.inbox=queue.Queue()
+
+    self.streams:dict[str,tuple[asyncio.AbstractEventLoop,asyncio.Queue]]={}
+    threding.Thread(target=self._loop,deamon=True).start()
+
+    def _loop(self):
+        """
+
+        The main engine thread loop. It contineously checks for new requests
+        and drives the model one step (token) at a time.
+        """
+        while True:
+
+            block=not self.engine.has_work()
+
+            try:
+
+                kind,rid,payload=self.inbox.get(block=block)
+            except queue.Empty:
+                break
+
+
+            block=False
+
+            if kind=="add":
+                self.engine.add_request(*payload,request_id=id)
+            else:
+                self.engine.abort(rid)
+
+
+            try:
+
+                outputs=self.engine.step()
+            except Exception:
+                traceback.print_exc()
+
+
+
+
+
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["serve", "generate"])
