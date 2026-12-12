@@ -1,16 +1,52 @@
 # mini-vllm
 
-A lightweight, single-file LLM inference engine and FastAPI server with paged KV caching, prefix caching, continuous batching, and CUDA graph support.
+A lightweight LLM inference engine and FastAPI server with paged KV caching, prefix caching, continuous batching, and CUDA graph support.
 
-- **Entrypoint:** [`src/mini_vllm/server.py`](src/mini_vllm/server.py)
+- **Package entrypoint:** `python -m mini_vllm` or `mini-vllm` *(legacy shim: [`src/mini_vllm/server.py`](src/mini_vllm/server.py))*
 - **Supported model architectures:** `llama`, `qwen2`, `qwen3`, `qwen3_moe`
+
+---
+
+## Project Structure
+
+```text
+mini-vllm/
+├── pyproject.toml
+├── README.md
+└── src/
+    └── mini_vllm/
+        ├── __init__.py              # Public exports (Config, SamplingParams, Engine, Output, create_app, main)
+        ├── __main__.py              # Enables `python -m mini_vllm ...`
+        ├── config.py                # Config, SamplingParams
+        ├── state.py                 # Shared runtime state (ATTN_FN, ATTN_META, TP_*)
+        ├── distributed.py           # Tensor-parallel sharding & all-reduce helpers
+        ├── server.py                # Compatibility shim forwarding to entrypoints
+        ├── engine/
+        │   ├── request.py           # Request, Output, DeTokenizer
+        │   ├── kv_cache.py          # KVcacheManager (paged blocks + prefix caching)
+        │   ├── scheduler.py         # ScheduledRequest, Scheduler (continuous batching)
+        │   └── llm_engine.py        # Engine
+        ├── layers/
+        │   ├── attention.py         # AttnMetadata, torch_ref_attention, flash_attention, ATTN_BACKENDS
+        │   ├── norm.py              # RMSNorm
+        │   ├── rotary.py            # rotary()
+        │   └── sampler.py           # sample()
+        ├── models/
+        │   ├── llama.py             # Attention, MLP, DecoderLayer, Model
+        │   └── loader.py            # load_model()
+        ├── worker/
+        │   └── model_runner.py      # ModelRunner (KV allocation, CUDA graphs, forward step)
+        └── entrypoints/
+            ├── api_server.py        # FastAPI app (`GET /health`, `POST /generate`)
+            └── cli.py               # CLI entrypoint (`serve`, `generate`)
+```
 
 ---
 
 ## 1. Run on a Local GPU
 
 ### Prerequisites
-- Python >= 3.12 (or >= 3.10 when running `server.py` directly)
+- Python >= 3.10
 - NVIDIA CUDA GPU
 
 ### Install dependencies
@@ -23,6 +59,7 @@ uv sync
 Or with `pip`:
 ```bash
 pip install torch fastapi uvicorn safetensors transformers huggingface_hub numpy
+pip install -e . --no-deps
 ```
 
 *(Optional, Ampere/SM 8.0+ GPUs such as RTX 30xx/40xx, L4, A100)*:
@@ -34,7 +71,7 @@ pip install flash-attn --no-build-isolation
 
 ### Single-prompt generation (`generate`)
 ```bash
-python src/mini_vllm/server.py generate \
+python -m mini_vllm generate \
   --model Qwen/Qwen3-0.6B \
   --prompt "The capital of France is" \
   --max-tokens 64 \
@@ -43,14 +80,14 @@ python src/mini_vllm/server.py generate \
 
 ### Start the HTTP API server (`serve`)
 ```bash
-python src/mini_vllm/server.py serve \
+python -m mini_vllm serve \
   --model Qwen/Qwen3-0.6B \
   --port 8000
 ```
 
 If you do not have `flash-attn` installed (or are on a pre-Ampere GPU like T4), pass `--attention-backend torch`:
 ```bash
-python src/mini_vllm/server.py serve \
+python -m mini_vllm serve \
   --model Qwen/Qwen3-0.6B \
   --attention-backend torch \
   --max-model-len 2048 \
@@ -63,26 +100,27 @@ python src/mini_vllm/server.py serve \
 
 1. Open [Google Colab](https://colab.research.google.com) and create a new notebook.
 2. Go to **Runtime → Change runtime type → Hardware accelerator → T4 GPU** (or **L4 / A100** on Colab Pro).
-3. Clone the repo (or upload `src/mini_vllm/server.py` directly via the Colab **Files** sidebar) and install missing packages:
+3. Clone the repo and install the package:
 
 ```python
 !nvidia-smi
 !git clone https://github.com/ANURAGYADAV008/mini-vllm.git
 %cd mini-vllm
 !pip install -q fastapi uvicorn safetensors transformers huggingface_hub
+!pip install -q -e . --no-deps
 ```
 
 4. **T4 GPU notes (15 GB VRAM, Turing SM 7.5):**
    - Use a smaller model than the default `Qwen/Qwen3-8B` (e.g., `Qwen/Qwen3-0.6B` or `Qwen/Qwen3-1.7B`) so weights + KV cache fit in 15 GB.
    - Use `--attention-backend torch` (`flash-attn` requires Ampere SM 8.0+).
-   - `Config.dtype` in `src/mini_vllm/server.py` defaults to `torch.bfloat16`. If you hit a `bfloat16` kernel error on T4, switch it to `torch.float16`:
+   - `Config.dtype` in `src/mini_vllm/config.py` defaults to `torch.bfloat16`. If you hit a `bfloat16` kernel error on T4, switch it to `torch.float16`:
      ```python
-     !sed -i 's/torch.bfloat16/torch.float16/' src/mini_vllm/server.py
+     !sed -i 's/torch.bfloat16/torch.float16/' src/mini_vllm/config.py
      ```
 
 5. Run generation:
 ```python
-!python src/mini_vllm/server.py generate \
+!python -m mini_vllm generate \
   --model Qwen/Qwen3-0.6B \
   --attention-backend torch \
   --max-model-len 2048 \
@@ -95,7 +133,7 @@ python src/mini_vllm/server.py serve \
 import subprocess, time, requests
 
 proc = subprocess.Popen([
-    "python", "src/mini_vllm/server.py", "serve",
+    "python", "-m", "mini_vllm", "serve",
     "--model", "Qwen/Qwen3-0.6B",
     "--attention-backend", "torch",
     "--max-model-len", "2048",
@@ -129,7 +167,7 @@ print(resp.json())
 2. In the right sidebar under **Notebook options**:
    - **Accelerator:** select **GPU T4 x2** *(prefer T4 x2 over P100, which is older Pascal SM 6.0)*.
    - **Internet:** toggle **ON** *(required to `pip install` packages and download Hugging Face models; requires a phone-verified Kaggle account)*.
-3. Clone the repo into `/kaggle/working` and install dependencies:
+3. Clone the repo into `/kaggle/working` and install it:
 
 ```python
 !nvidia-smi
@@ -137,16 +175,17 @@ print(resp.json())
 !git clone https://github.com/ANURAGYADAV008/mini-vllm.git
 %cd /kaggle/working/mini-vllm
 !pip install -q fastapi uvicorn safetensors transformers huggingface_hub
+!pip install -q -e . --no-deps
 ```
 
 4. *(Recommended on T4)* Switch default `bfloat16` to `float16` if needed:
 ```python
-!sed -i 's/torch.bfloat16/torch.float16/' src/mini_vllm/server.py
+!sed -i 's/torch.bfloat16/torch.float16/' src/mini_vllm/config.py
 ```
 
-5. Run `generate` or `serve` using the same commands as Colab:
+5. Run `generate` or `serve`:
 ```python
-!python src/mini_vllm/server.py generate \
+!python -m mini_vllm generate \
   --model Qwen/Qwen3-0.6B \
   --attention-backend torch \
   --max-model-len 2048 \
@@ -154,13 +193,53 @@ print(resp.json())
   --max-tokens 64
 ```
 
-*(Note: `server.py` runs with `tensor_parallel_size = 1` by default, so on `GPU T4 x2` it uses a single 15 GB T4 GPU.)*
+*(Note: `Config.tensor_parallel_size` defaults to `1`, so on `GPU T4 x2` it uses a single 15 GB T4 GPU.)*
 
 ---
 
-## 4. CLI Options & HTTP API
+## 4. Call Colab / Kaggle Server from Your Local Terminal
 
-### CLI Arguments (`src/mini_vllm/server.py`)
+After starting the server in background mode on port `8000` (Step 2.6), expose it with a Cloudflare Quick Tunnel (no account required):
+
+```python
+!wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /tmp/cloudflared
+!chmod +x /tmp/cloudflared
+
+import subprocess, re
+
+tunnel_proc = subprocess.Popen(
+    ["/tmp/cloudflared", "tunnel", "--url", "http://localhost:8000"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+
+for line in tunnel_proc.stdout:
+    m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+    if m:
+        print("Public URL:", m.group(0))
+        break
+```
+
+Then from your local Ubuntu terminal, replace `<PUBLIC_URL>` with the printed URL:
+
+```bash
+curl https://<PUBLIC_URL>/health
+
+curl -X POST https://<PUBLIC_URL>/generate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "The capital of France is",
+    "max_tokens": 64,
+    "temperature": 0.0
+  }'
+```
+
+---
+
+## 5. CLI Options & HTTP API
+
+### CLI Arguments ([`src/mini_vllm/entrypoints/cli.py`](src/mini_vllm/entrypoints/cli.py))
 | Argument | Default | Description |
 |---|---|---|
 | `command` | *(required)* | `serve` (HTTP server) or `generate` (single prompt CLI) |
