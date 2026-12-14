@@ -5,6 +5,8 @@ import uvicorn
 from ..config import Config, SamplingParams
 from ..engine.llm_engine import Engine
 from ..layers.attention import ATTN_BACKENDS
+
+from .api_server import create_app
 from .api_server import create_app
 
 
