@@ -75,6 +75,21 @@ class MLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+
+def add_rmsnorm(norm:RMSNorm,x,residual):
+
+    if TRITON_KERNELS:
+        if residual is None:
+            return tk.rmsnorm(x,norm.weight,norm.eps,residual=residual)
+        return tk.rmsnorm(x,norm.weight,norm.eps,reshape=residual),residual
+    residual=x if residual is None else residual+ x
+    return norm(residual),residual
+
+
+
+
+
+
 class DecoderLayer(nn.Module):
     def __init__(self, cfg, layer_idx: int):
         super().__init__()
@@ -84,9 +99,9 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
 
     def forward(self, x, cos, sin):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
-        x = x + self.mlp(self.post_attention_layernorm(x))
-        return x
+        h,residual=add_rmsnorm(self.input_layernorm,x,residual)
+        h,residual=add_rmsnorm(self.post_attention_layernorm,self.self_attn(h,cos,sin),residual)
+        return self.mlp(h),residual
 
 
 class Model(nn.Module):
