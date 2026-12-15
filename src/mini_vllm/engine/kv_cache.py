@@ -8,6 +8,7 @@ class KVcacheManager:
     def __init__(self, num_blocks: int, block_size: int, enable_caching: bool):
         self.block_size = block_size
         self.enable_caching = enable_caching
+        self.num_blocks = num_blocks
         self.ref_cnt = [0] * num_blocks
         self.block_hash: list[int | None] = [None] * num_blocks
         # Block 0 is reserved as the dummy padding block
@@ -79,7 +80,7 @@ class KVcacheManager:
             return
 
         self._update_hashes(req)
-        for i in range(min(num_tokens, req.num_tokens) // self.block_size):
+        for i in range(min(num_tokens, req.num_tokens - req.pending) // self.block_size):
             b, h = req.block_ids[i], req.block_hashes[i]
             if self.block_hash[b] is None:
                 self.block_hash[b] = h

@@ -9,8 +9,8 @@ except Exception:
     FLASH_ATTN_AVAILABLE = False
 
 try:
-    tk = importlib.import_module("tinykernels")
-    tc = importlib.import_module("tinycomm")
+    from . import tinykernels as tk
+    tc = None
     TRITON_KERNELS_AVAILABLE = True
 except Exception:
     tk = None

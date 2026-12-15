@@ -7,7 +7,6 @@ from ..engine.llm_engine import Engine
 from ..layers.attention import ATTN_BACKENDS
 
 from .api_server import create_app
-from .api_server import create_app
 
 
 def main():
@@ -25,6 +24,7 @@ def main():
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
     parser.add_argument("--no-cuda-graphs", action="store_true")
     parser.add_argument("--no-prefix-caching", action="store_true")
+    parser.add_argument("--no-triton-kernels", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -37,6 +37,7 @@ def main():
         gpu_memory_utilization=args.gpu_memory_utilization,
         use_cuda_graphs=not args.no_cuda_graphs,
         enable_prefix_caching=not args.no_prefix_caching,
+        use_triton_kernels=not args.no_triton_kernels,
         seed=args.seed,
     )
     engine = Engine(cfg)

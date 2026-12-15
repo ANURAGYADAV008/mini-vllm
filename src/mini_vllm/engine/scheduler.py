@@ -40,7 +40,7 @@ class Scheduler:
             req = self.running[i]
             n = min(req.num_tokens - req.num_computed_tokens, budget)
 
-            if not self.kv.allocate(req, n):
+            while not self.kv.allocate(req, n):
                 victim = self.running.pop()
                 victim.was_preempted = True
                 victim.num_computed_tokens = 0
@@ -50,7 +50,9 @@ class Scheduler:
                 preempted = True
                 if victim is req:
                     break
-                continue
+
+            if req not in self.running:
+                break
 
             plan[req.request_id] = n
             budget -= n

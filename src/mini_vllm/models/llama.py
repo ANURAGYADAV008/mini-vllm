@@ -13,6 +13,7 @@ class Attention(nn.Module):
         self.H = cfg.num_attention_heads
         self.Hkv = cfg.num_key_value_heads
         self.D = getattr(cfg, "head_dim", None) or cfg.hidden_size // self.H
+        self.eps = cfg.rms_norm_eps
 
         qkv_bias = getattr(cfg, "attention_bias", False) or cfg.model_type == "qwen2"
         self.q_proj = nn.Linear(cfg.hidden_size, self.H * self.D, bias=qkv_bias)
@@ -38,22 +39,48 @@ class Attention(nn.Module):
         k = self.k_proj(x).view(T, self.Hkv, self.D)
         v = self.v_proj(x).view(T, self.Hkv, self.D)
 
-        if self.q_norm is not None and self.k_norm is not None:
-            q, k = self.q_norm(q), self.k_norm(k)
-
-        q, k = rotary(q, cos, sin), rotary(k, cos, sin)
-
         meta = state.ATTN_META
-        if meta is None:
-            return self.o_proj(q.reshape(T, -1) * 0)
+        qw = self.q_norm.weight if self.q_norm is not None else None
+        kw = self.k_norm.weight if self.k_norm is not None else None
 
-        if self.kv_cache is None:
-            raise RuntimeError("KV cache has not been initialized")
-        k_cache, v_cache = self.kv_cache[0], self.kv_cache[1]
-        n = meta.slot_mapping.shape[0]
+        if state.TRITON_KERNELS and state.tk is not None and x.is_cuda:
+            if meta is None:
+                state.tk.qk_norm_rope(q, k, cos, sin, qw, kw, self.eps)
+                return self.o_proj(q.reshape(T, -1) * 0)
 
-        k_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, k[:n])
-        v_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, v[:n])
+            if self.kv_cache is None:
+                raise RuntimeError("KV cache has not been initialized")
+            k_cache, v_cache = self.kv_cache[0], self.kv_cache[1]
+            n = meta.slot_mapping.shape[0]
+            state.tk.qk_norm_rope(
+                q[:n],
+                k[:n],
+                cos[:n],
+                sin[:n],
+                qw,
+                kw,
+                self.eps,
+                v=v[:n],
+                k_cache=k_cache,
+                v_cache=v_cache,
+                slot_mapping=meta.slot_mapping,
+            )
+        else:
+            if self.q_norm is not None and self.k_norm is not None:
+                q, k = self.q_norm(q), self.k_norm(k)
+
+            q, k = rotary(q, cos, sin), rotary(k, cos, sin)
+
+            if meta is None:
+                return self.o_proj(q.reshape(T, -1) * 0)
+
+            if self.kv_cache is None:
+                raise RuntimeError("KV cache has not been initialized")
+            k_cache, v_cache = self.kv_cache[0], self.kv_cache[1]
+            n = meta.slot_mapping.shape[0]
+
+            k_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, k[:n])
+            v_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, v[:n])
 
         attn_out = state.ATTN_FN(q[:n], k_cache, v_cache, meta, self.D ** -0.5)
 
@@ -72,22 +99,24 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if state.TRITON_KERNELS and state.tk is not None and x.is_cuda:
+            act = state.tk.silu_and_mul(gate, up)
+        else:
+            act = F.silu(gate) * up
+        return self.down_proj(act)
 
 
-
-def add_rmsnorm(norm:RMSNorm,x,residual):
-
-    if TRITON_KERNELS:
+def add_rmsnorm(norm: RMSNorm, x: torch.Tensor, residual: torch.Tensor | None):
+    """Apply residual addition (when present) followed by RMSNorm."""
+    if state.TRITON_KERNELS and state.tk is not None and x.is_cuda:
         if residual is None:
-            return tk.rmsnorm(x,norm.weight,norm.eps,residual=residual)
-        return tk.rmsnorm(x,norm.weight,norm.eps,reshape=residual),residual
-    residual=x if residual is None else residual+ x
-    return norm(residual),residual
+            return state.tk.rmsnorm(x, norm.weight, norm.eps), x
+        return state.tk.rmsnorm(x, norm.weight, norm.eps, residual=residual), residual
 
-
-
-
+    residual = x if residual is None else residual + x
+    return norm(residual), residual
 
 
 class DecoderLayer(nn.Module):
@@ -98,10 +127,10 @@ class DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
 
-    def forward(self, x, cos, sin):
-        h,residual=add_rmsnorm(self.input_layernorm,x,residual)
-        h,residual=add_rmsnorm(self.post_attention_layernorm,self.self_attn(h,cos,sin),residual)
-        return self.mlp(h),residual
+    def forward(self, x, cos, sin, residual):
+        h, residual = add_rmsnorm(self.input_layernorm, x, residual)
+        h, residual = add_rmsnorm(self.post_attention_layernorm, self.self_attn(h, cos, sin), residual)
+        return self.mlp(h), residual
 
 
 class Model(nn.Module):
@@ -130,9 +159,11 @@ class Model(nn.Module):
     def forward(self, input_ids, positions):
         cos, sin = self.cos[positions], self.sin[positions]
         x = self.embed_tokens(input_ids)
+        residual = None
         for layer in self.layers:
-            x = layer(x, cos, sin)
-        return self.norm(x)
+            x, residual = layer(x, cos, sin, residual)
+        x, _ = add_rmsnorm(self.norm, x, residual)
+        return x
 
     def logits(self, hidden):
         w = self.embed_tokens.weight if self.tie else self.lm_head.weight

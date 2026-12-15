@@ -31,6 +31,15 @@ class Config:
             warnings.warn("flash_attention is not available; defaulting to torch")
             self.attention_backend = "torch"
 
+        if (self.attention_backend == "triton" or self.use_triton_kernels) and not state.TRITON_KERNELS_AVAILABLE:
+            warnings.warn("triton kernels not available; falling back to torch")
+            if self.attention_backend == "triton":
+                self.attention_backend = "flash_attn" if state.FLASH_ATTN_AVAILABLE else "torch"
+            self.use_triton_kernels = False
+
+        if not self.use_triton_kernels:
+            self.p2p_all_reduce = False
+
         if self.block_size == 0:
             self.block_size = 256 if self.attention_backend == "flash_attn" else 16
 
@@ -47,6 +56,7 @@ class SamplingParams:
     ignore_eos: bool = False
     repetition_penalty: float = 1.0
     repeat_last_n: int = 0
+    stop: list[str] | None = None
 
     forced_token_ids: list[int] | None = None
     return_logprobs: bool = False

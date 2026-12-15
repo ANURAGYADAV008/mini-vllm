@@ -11,10 +11,11 @@ from .. import state
 class AttnMetadata:
     slot_mapping: torch.Tensor
     query_start_loc: torch.Tensor
-    cur_seqlens_k: torch.Tensor
+    cu_seqlens_k: torch.Tensor
     block_table: torch.Tensor
     num_seqs: int
     max_query_len: int
+    max_seq_len: int
     query_start_loc_cpu: list[int]
     seq_lens_cpu: list[int]
 
@@ -71,7 +72,9 @@ def flash_attention(q, k_cache, v_cache, meta, scale):
 
 
 def triton_attention(q, k_cache, v_cache, meta, scale):
-    raise NotImplementedError("triton attention is not implemented")
+    if state.tk is None:
+        raise RuntimeError("triton/tinykernels is not available")
+    return state.tk.paged_attention(q, k_cache, v_cache, meta, scale)
 
 
 ATTN_BACKENDS = {
