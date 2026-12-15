@@ -100,6 +100,18 @@ class AsyncEngine:
                 f"Last step launched: {getattr(getattr(e, 'runner', None), 'last_launch', None)}",
                 flush=True,
             )
+            if state.TP_P2P is not None:
+                try:
+                    print(
+                        f"[mini-vllm] WATCHDOG: P2P all-reduce state on rank 0: {state.TP_P2P.snapshot()}",
+                        flush=True,
+                    )
+                except Exception as ex:
+                    print(
+                        f"[mini-vllm] WATCHDOG: couldn't read the P2P all-reduce state: {ex!r}",
+                        flush=True,
+                    )
+            print("[mini-vllm] WATCHDOG: Python stacks, rank 0 then the workers:", flush=True)
             faulthandler.dump_traceback(all_threads=True)
             for p in state.TP_WORKERS:
                 if hasattr(signal, "SIGUSR1") and p.pid is not None:
