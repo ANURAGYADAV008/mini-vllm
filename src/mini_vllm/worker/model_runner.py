@@ -11,10 +11,13 @@ from ..layers.sampler import sample
 from ..models.loader import load_model
 
 
-def to_gpu(data, dtype=None) -> torch.Tensor:
-    """Copy host data to CUDA using pinned memory and a non-blocking transfer."""
-    t = torch.as_tensor(data, dtype=dtype)
-    return t.pin_memory().to("cuda", non_blocking=True)
+def _copy_to_gpu(cpu_buf: torch.Tensor, gpu_buf: torch.Tensor, data) -> torch.Tensor:
+    """Copy a host sequence into a pre-allocated pinned buffer, then async-copy to GPU."""
+    n = len(data)
+    if n == 0:
+        return gpu_buf[:0]
+    cpu_buf[:n].copy_(torch.as_tensor(data, dtype=cpu_buf.dtype))
+    return gpu_buf[:n].copy_(cpu_buf[:n], non_blocking=True)
 
 
 @dataclass
@@ -51,11 +54,27 @@ class ModelRunner:
 
         N, S = cfg.max_num_batched_tokens, cfg.max_num_seqs
         z = lambda *shape, dt=torch.int32: torch.zeros(*shape, dtype=dt, device="cuda")
+        pin = lambda *shape, dt=torch.int32: torch.zeros(*shape, dtype=dt, pin_memory=True)
 
+        # Persistent GPU buffers (fixed addresses for CUDA graphs).
         self.input_ids, self.positions = z(N, dt=torch.int64), z(N, dt=torch.int64)
         self.slot_mapping = z(N, dt=torch.int64)
         self.query_start_loc, self.cu_seqlens_k = z(S + 1), z(S + 1)
         self.block_table = z(S, self.max_blocks_per_seq)
+        self.gpu_logit_rows = z(S, dt=torch.int64)
+        self.gpu_fill_rows = z(S, dt=torch.int64)
+        self.gpu_fill_src = z(S, dt=torch.int64)
+
+        # Pre-allocated pinned CPU staging buffers (avoids per-step cudaHostAlloc).
+        self.cpu_input_ids = pin(N, dt=torch.int64)
+        self.cpu_positions = pin(N, dt=torch.int64)
+        self.cpu_slot_mapping = pin(N, dt=torch.int64)
+        self.cpu_query_start_loc = pin(S + 1)
+        self.cpu_cu_seqlens_k = pin(S + 1)
+        self.cpu_block_table = pin(S, self.max_blocks_per_seq)
+        self.cpu_logit_rows = pin(S, dt=torch.int64)
+        self.cpu_fill_rows = pin(S, dt=torch.int64)
+        self.cpu_fill_src = pin(S, dt=torch.int64)
 
         # Captured CUDA graphs: ("decode", batch_size) or ("mixed", token_count) -> (graph, out)
         self.graphs: dict[tuple[str, int], tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
@@ -66,7 +85,7 @@ class ModelRunner:
 
         # Sampled token IDs stay on GPU in prev_tokens and copy async into pinned tokens_host.
         self.prev_tokens = z(S, dt=torch.int64)
-        self.tokens_host = torch.zeros(S, dtype=torch.int64, pin_memory=True)
+        self.tokens_host = pin(S, dt=torch.int64)
         self.last_launch: dict | None = None
 
     @torch.inference_mode()
@@ -183,20 +202,24 @@ class ModelRunner:
     def _upload(self, p: PackedBatch, for_graph: bool):
         T, B = len(p.ids), len(p.seq_lens)
 
-        self.input_ids[:T].copy_(to_gpu(p.ids, torch.int64))
-        self.positions[:T].copy_(to_gpu(p.pos, torch.int64))
-        self.slot_mapping[:T].copy_(to_gpu(p.slots, torch.int64))
-        self.query_start_loc[:B + 1].copy_(to_gpu(p.qsl, torch.int32))
-        self.cu_seqlens_k[:B + 1].copy_(
-            to_gpu([0] + np.cumsum(p.seq_lens).tolist(), torch.int32)
-        )
-        self.block_table[:B].copy_(to_gpu(p.bt))
+        _copy_to_gpu(self.cpu_input_ids, self.input_ids, p.ids)
+        _copy_to_gpu(self.cpu_positions, self.positions, p.pos)
+        _copy_to_gpu(self.cpu_slot_mapping, self.slot_mapping, p.slots)
+        _copy_to_gpu(self.cpu_query_start_loc, self.query_start_loc, p.qsl)
+
+        self.cpu_cu_seqlens_k[0] = 0
+        if B:
+            np.cumsum(p.seq_lens, dtype=np.int32, out=self.cpu_cu_seqlens_k[1:B + 1].numpy())
+        self.cu_seqlens_k[:B + 1].copy_(self.cpu_cu_seqlens_k[:B + 1], non_blocking=True)
+
+        self.cpu_block_table[:B].copy_(torch.from_numpy(p.bt))
+        self.block_table[:B].copy_(self.cpu_block_table[:B], non_blocking=True)
 
         if p.fill_rows:
             if state.TP_SIZE > 1 and dist.is_available() and dist.is_initialized():
                 dist.broadcast(self.prev_tokens, src=0)
-            rows = to_gpu(p.fill_rows, torch.int64)
-            src = to_gpu(p.fill_src, torch.int64)
+            rows = _copy_to_gpu(self.cpu_fill_rows, self.gpu_fill_rows, p.fill_rows)
+            src = _copy_to_gpu(self.cpu_fill_src, self.gpu_fill_src, p.fill_src)
             self.input_ids[rows] = self.prev_tokens[src]
 
         max_seq_len = self.cfg.max_model_len if for_graph else max(p.seq_lens)
@@ -264,7 +287,8 @@ class ModelRunner:
     @torch.inference_mode()
     def forward_logits(self, packed: PackedBatch, mode: str, size: int | None) -> torch.Tensor:
         hidden = self.forward_step(packed, mode, size)
-        return self.model.logits(hidden[to_gpu(packed.logit_rows, torch.int64)])
+        rows = _copy_to_gpu(self.cpu_logit_rows, self.gpu_logit_rows, packed.logit_rows)
+        return self.model.logits(hidden[rows])
 
     @torch.inference_mode()
     def launch_forward(self, prepared) -> torch.Tensor:

@@ -16,9 +16,8 @@ class Attention(nn.Module):
         self.eps = cfg.rms_norm_eps
 
         qkv_bias = getattr(cfg, "attention_bias", False) or cfg.model_type == "qwen2"
-        self.q_proj = nn.Linear(cfg.hidden_size, self.H * self.D, bias=qkv_bias)
-        self.k_proj = nn.Linear(cfg.hidden_size, self.Hkv * self.D, bias=qkv_bias)
-        self.v_proj = nn.Linear(cfg.hidden_size, self.Hkv * self.D, bias=qkv_bias)
+        self.qkv_sizes = [self.H * self.D, self.Hkv * self.D, self.Hkv * self.D]
+        self.qkv_proj = nn.Linear(cfg.hidden_size, sum(self.qkv_sizes), bias=qkv_bias)
         self.o_proj = nn.Linear(self.H * self.D, cfg.hidden_size, bias=False)
 
         self.qk_norm = cfg.model_type in ("qwen3", "qwen3_moe")
@@ -35,9 +34,10 @@ class Attention(nn.Module):
     def forward(self, x, cos, sin):
         T = x.shape[0]  # x is passed in as packed
 
-        q = self.q_proj(x).view(T, self.H, self.D)
-        k = self.k_proj(x).view(T, self.Hkv, self.D)
-        v = self.v_proj(x).view(T, self.Hkv, self.D)
+        q, k, v = self.qkv_proj(x).split(self.qkv_sizes, dim=-1)
+        q = q.view(T, self.H, self.D)
+        k = k.view(T, self.Hkv, self.D)
+        v = v.view(T, self.Hkv, self.D)
 
         meta = state.ATTN_META
         qw = self.q_norm.weight if self.q_norm is not None else None
@@ -84,6 +84,9 @@ class Attention(nn.Module):
 
         attn_out = state.ATTN_FN(q[:n], k_cache, v_cache, meta, self.D ** -0.5)
 
+        if n == T:
+            return self.o_proj(attn_out.reshape(T, -1))
+
         out = torch.zeros_like(q)
         out[:n] = attn_out
         return self.o_proj(out.reshape(T, -1))
@@ -92,15 +95,12 @@ class Attention(nn.Module):
 class MLP(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        hidden_size = cfg.hidden_size
-        intermediate_size = cfg.intermediate_size
-        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
-        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
-        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.gate_up_sizes = [cfg.intermediate_size, cfg.intermediate_size]
+        self.gate_up_proj = nn.Linear(cfg.hidden_size, 2 * cfg.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
 
     def forward(self, x):
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
+        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
         if state.TRITON_KERNELS and state.tk is not None and x.is_cuda:
             act = state.tk.silu_and_mul(gate, up)
         else:

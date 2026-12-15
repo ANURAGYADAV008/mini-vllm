@@ -6,11 +6,8 @@ from ..config import SamplingParams
 
 
 def _to_device(data, device: torch.device, dtype=None) -> torch.Tensor:
-    """Copy host data to target device, using pinned non-blocking transfer on CUDA."""
-    t = torch.as_tensor(data, dtype=dtype)
-    if device.type == "cuda":
-        return t.pin_memory().to(device, non_blocking=True)
-    return t.to(device)
+    """Copy small host metadata directly to target device without dynamic pin_memory()."""
+    return torch.as_tensor(data, dtype=dtype, device=device)
 
 
 def apply_repetition_penalty(logits: torch.Tensor, params: list[SamplingParams], token_ids: list[list[int]]):
